@@ -4,6 +4,11 @@ import java.awt.image.BufferedImage;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 
 import javax.imageio.ImageIO;
 
@@ -19,10 +24,20 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class ProductImagesTest {
     @TempDir Path root;
+    private ProductImages images;
+
+    @BeforeEach
+    void start() {
+        images = new ProductImages(root.toString());
+    }
+
+    @AfterEach
+    void stop() {
+        images.shutdown();
+    }
 
     @Test
     void existingProductUsesSmallerImageAndKeepsOriginal() throws Exception {
-        ProductImages images = new ProductImages(root.toString());
         Path original = root.resolve("flower.jpg");
         BufferedImage photo = new BufferedImage(1600, 1200, BufferedImage.TYPE_INT_RGB);
         Random random = new Random(12);
@@ -32,7 +47,8 @@ class ProductImagesTest {
         ImageIO.write(photo, "jpg", original.toFile());
         byte[] before = Files.readAllBytes(original);
         assertEquals(original.toString(), images.previewOrOriginal(original.toString()));
-        images.generate(original);
+        images.backfill();
+        images.shutdown();
         Path preview = Path.of(images.previewOrOriginal(original.toString()));
         assertTrue(Files.size(preview) < before.length);
         assertArrayEquals(before, Files.readAllBytes(original));
@@ -52,7 +68,6 @@ class ProductImagesTest {
 
     @Test
     void sameFilenameGetsFreshUrlsAndSmallFilesStayUnchanged() {
-        ProductImages images = new ProductImages(root.toString());
         var upload = new MockMultipartFile("file", "rose.JPG", "image/jpeg", new byte[1024]);
         String first = images.save(upload);
         assertNotEquals(first, images.save(upload));
@@ -61,15 +76,14 @@ class ProductImagesTest {
 
     @Test
     void unreadableImageFallsBackToOriginal() {
-        ProductImages images = new ProductImages(root.toString());
         String original = images.save(new MockMultipartFile("file", "broken.png", "image/png", new byte[70000]));
+        images.shutdown();
         assertEquals(original, images.previewOrOriginal(original));
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void replacementKeepsOnlyTheImageReferencedAfterTransaction(boolean commit) {
-        ProductImages images = new ProductImages(root.toString());
         var file = new MockMultipartFile("file", "flower.jpg", "image/jpeg", new byte[1024]);
         String previous = images.save(file);
         TransactionSynchronizationManager.initSynchronization();
@@ -86,5 +100,48 @@ class ProductImagesTest {
         } finally {
             TransactionSynchronizationManager.clearSynchronization();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void uploadDoesNotWaitForWorkerAndOnlyCommittedImagesRun(boolean commit) throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger runs = new AtomicInteger();
+        Thread caller = Thread.currentThread();
+        images.shutdown();
+        images = new ProductImages(root.toString()) {
+            @Override void generate(Path original) {
+                if (Thread.currentThread() == caller) fail("上传线程不应生成缩略图");
+                runs.incrementAndGet();
+                started.countDown();
+                try {
+                    release.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        var file = new MockMultipartFile("file", "flower.jpg", "image/jpeg", new byte[70000]);
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            String path = images.save(file);
+            assertTrue(Files.exists(Path.of(path)));
+            assertEquals(0, runs.get());
+            int status = commit ? TransactionSynchronization.STATUS_COMMITTED
+                    : TransactionSynchronization.STATUS_ROLLED_BACK;
+            TransactionSynchronizationManager.getSynchronizations().forEach(sync -> sync.afterCompletion(status));
+            assertEquals(commit, Files.exists(Path.of(path)));
+            if (commit) {
+                assertTrue(started.await(2, TimeUnit.SECONDS));
+                assertEquals(path, images.previewOrOriginal(path));
+                images.delete(Path.of(path));
+            }
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+            release.countDown();
+            images.shutdown();
+        }
+        assertEquals(commit ? 1 : 0, runs.get());
     }
 }
