@@ -42,7 +42,7 @@ public class shoppingCartServiceImp implements shoppingCartService {
         List<shoppingCart> cartItems = shoppingCartMapper.selectCartItemsByUserId(userId);
         for (shoppingCart item : cartItems) {
             String dbImagePath = item.getAttachedFilePath();
-            String imageUrl = getimagePath.changeImagePath(dbImagePath);
+            String imageUrl = getimagePath.previewUrl(dbImagePath);
             item.setAttachedFilePath(imageUrl);
         }
         Result result = new Result();

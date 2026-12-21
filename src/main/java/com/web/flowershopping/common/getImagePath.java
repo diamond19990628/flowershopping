@@ -1,22 +1,30 @@
 package com.web.flowershopping.common;
 
+import java.nio.file.Path;
+
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
+
 @Component
 public class getImagePath {
-    @Value("${upload.path}")
-    String root_path;
+    private final ProductImages images;
+    private final String root;
+    private final String prefix;
 
-    @Value("${url.path}")
-    String url_path;
+    public getImagePath(ProductImages images, @Value("${upload.path}") String directory,
+            @Value("${url.path}") String domain, @Value("${image.path}") String imagePath) {
+        this.images = images;
+        root = Path.of(directory).toAbsolutePath().normalize() + "/";
+        prefix = domain.replaceFirst("/+$", "") + "/" + imagePath.replaceAll("^/+|/+$", "") + "/";
+    }
 
-    @Value("${image.path}")
-    String image_path;
+    public String previewUrl(String path) {
+        return changeImagePath(images.previewOrOriginal(path));
+    }
 
-    public String changeImagePath(String db_path){
-        String relativePath = db_path.replace(root_path,"");
-
-        String imageUrl = url_path+ image_path+ relativePath;
-        return imageUrl;
+    public String changeImagePath(String path) {
+        if (path == null || path.isBlank()) return path;
+        String relative = path.startsWith(root) ? path.substring(root.length()) : path;
+        return prefix + relative.replaceFirst("^/+", "");
     }
 }

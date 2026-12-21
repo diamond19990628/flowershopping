@@ -90,7 +90,7 @@ public class OrderServiceImp implements OrderService{
             for(int j = 0;j<currentOrder.getOrder_items().size();j++){
                 OrderItem currentOrderItem = currentOrder.getOrder_items().get(j);
                 // 图片置换
-                String imagePath = getImagePath.changeImagePath(currentOrderItem.getAttachedFilePath());
+                String imagePath = getImagePath.previewUrl(currentOrderItem.getAttachedFilePath());
                 currentOrderItem.setAttachedFilePath(imagePath);
             }
         }
@@ -313,7 +313,7 @@ public class OrderServiceImp implements OrderService{
         for(Order order : orderInfoResult){
             for(OrderItem orderItem : order.getOrder_items()){
                 // 图片置换
-                String imagePath = getImagePath.changeImagePath(orderItem.getAttachedFilePath());
+                String imagePath = getImagePath.previewUrl(orderItem.getAttachedFilePath());
                 orderItem.setAttachedFilePath(imagePath);
             }
         }
@@ -345,7 +345,7 @@ public class OrderServiceImp implements OrderService{
         Order updatedOrder = orderMapper.selectOrderByOrderNo(order_no,null);
         for(OrderItem orderItem : updatedOrder.getOrder_items()){
             // 图片置换
-            String imagePath = getImagePath.changeImagePath(orderItem.getAttachedFilePath());
+            String imagePath = getImagePath.previewUrl(orderItem.getAttachedFilePath());
             orderItem.setAttachedFilePath(imagePath);
         }
         Result result = new Result();
