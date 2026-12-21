@@ -8,6 +8,16 @@ public class AttachedFIlePhoto {
 
     private Integer attachedFileId;
     private String attachedFilePath;
+    private String originalUrl;
+
+    public String getOriginalUrl() {
+        return originalUrl;
+    }
+
+    public void setOriginalUrl(String originalUrl) {
+        this.originalUrl = originalUrl;
+    }
+
     private LocalDateTime entryDate;
     private LocalDateTime updateDate;
 
