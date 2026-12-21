@@ -6,6 +6,13 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.imageio.ImageIO;
 
@@ -20,6 +27,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.web.multipart.MultipartFile;
 
 import com.web.flowershopping.common.Exception.CreateException;
+import jakarta.annotation.PreDestroy;
 import net.coobird.thumbnailator.Thumbnails;
 
 @Component
@@ -28,6 +36,15 @@ public class ProductImages {
     private static final int EDGE = 640;
     private final Path root;
     private final Path previews;
+    // 只排队文件路径，不保留请求对象或图片字节。限制同时解码的图片数量。
+    private final ThreadPoolExecutor thumbnails = new ThreadPoolExecutor(
+            1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(128), task -> {
+                Thread worker = new Thread(task, "product-thumbnails");
+                worker.setDaemon(true);
+                return worker;
+            });
+    private final Set<Path> pending = ConcurrentHashMap.newKeySet();
+    private final AtomicBoolean rescan = new AtomicBoolean();
 
     public ProductImages(@Value("${upload.path}") String directory) {
         root = Path.of(directory).toAbsolutePath().normalize();
@@ -41,19 +58,32 @@ public class ProductImages {
             throw new CreateException("不支持的图片扩展名");
         }
         Path original = root.resolve(UUID.randomUUID() + "." + suffix);
+        Path temporary = original.resolveSibling(original.getFileName() + ".part");
         try {
             Files.createDirectories(root);
             try (var input = file.getInputStream()) {
-                Files.copy(input, original);
+                Files.copy(input, temporary);
             }
+            pending.add(original);
+            Files.move(temporary, original, StandardCopyOption.ATOMIC_MOVE);
         } catch (IOException e) {
-            cleanup(original);
+            pending.remove(original);
+            cleanup(temporary);
             throw new CreateException("文件上传失败");
         }
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
-            cleanupOnCompletion(original, TransactionSynchronization.STATUS_ROLLED_BACK);
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    if (status == STATUS_ROLLED_BACK) cleanup(original);
+                    pending.remove(original);
+                    if (status == STATUS_COMMITTED) enqueue(() -> generate(original));
+                }
+            });
+        } else {
+            pending.remove(original);
+            enqueue(() -> generate(original));
         }
-        generate(original);
         return original.toString();
     }
 
@@ -73,14 +103,10 @@ public class ProductImages {
     // 数据库回滚时仍需要旧图，提交成功后才能删除。
     public void deleteAfterCommit(String path) {
         if (path == null || path.isBlank()) return;
-        cleanupOnCompletion(root.resolve(path).normalize(), TransactionSynchronization.STATUS_COMMITTED);
-    }
-
-    private void cleanupOnCompletion(Path original, int expectedStatus) {
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCompletion(int status) {
-                if (status == expectedStatus) cleanup(original);
+                if (status == STATUS_COMMITTED) cleanup(root.resolve(path).normalize());
             }
         });
     }
@@ -97,31 +123,53 @@ public class ProductImages {
         if (!root.equals(original.toAbsolutePath().normalize().getParent())) {
             throw new IOException("图片不在上传目录中");
         }
-        Files.deleteIfExists(previews.resolve(original.getFileName()));
         Files.deleteIfExists(original);
+        Files.deleteIfExists(previews.resolve(original.getFileName()));
     }
 
     @EventListener(ApplicationReadyEvent.class)
     public void backfill() {
-        Thread worker = new Thread(() -> {
-            if (!Files.isDirectory(root)) return;
-            try (var entries = Files.list(root)) {
-                entries.filter(Files::isRegularFile).forEach(this::generate);
-            } catch (IOException e) {
-                log.warn("无法扫描商品图片目录", e);
-            }
-        }, "product-thumbnails");
-        worker.setDaemon(true);
-        worker.start();
+        enqueue(this::scan);
     }
 
-    // Serialize decoding to bound peak memory, and publish only complete images to Nginx.
-    synchronized void generate(Path original) {
+    private void enqueue(Runnable task) {
+        try {
+            thumbnails.execute(() -> {
+                task.run();
+                if (thumbnails.getQueue().isEmpty() && rescan.getAndSet(false)) scan();
+            });
+        } catch (RejectedExecutionException e) {
+            // 队列满时稍后补扫，绝不在上传线程压缩。
+            if (rescan.compareAndSet(false, true)) log.warn("缩略图队列已满或正在关闭，稍后补扫");
+        }
+    }
+
+    private void scan() {
+        if (!Files.isDirectory(root)) return;
+        try (var entries = Files.list(root)) {
+            entries.takeWhile(path -> !Thread.currentThread().isInterrupted()).filter(Files::isRegularFile).filter(path -> !pending.contains(path)).forEach(this::generate);
+        } catch (IOException e) {
+            log.warn("无法扫描商品图片目录", e);
+        }
+    }
+
+    @PreDestroy
+    void shutdown() {
+        thumbnails.shutdown();
+        try {
+            if (!thumbnails.awaitTermination(5, TimeUnit.SECONDS)) thumbnails.shutdownNow();
+        } catch (InterruptedException e) {
+            thumbnails.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    void generate(Path original) {
         String format = extension(original.getFileName().toString());
         if (!format.matches("jpg|jpeg|png")) return;
         Path target = previews.resolve(original.getFileName());
         try {
-            if (Files.exists(target) || Files.size(original) < 64 * 1024) return;
+            if (Files.exists(target) || !Files.isRegularFile(original) || Files.size(original) < 64 * 1024) return;
             try (var input = ImageIO.createImageInputStream(original.toFile())) {
                 var readers = ImageIO.getImageReaders(input);
                 if (!readers.hasNext()) return;
@@ -142,8 +190,11 @@ public class ProductImages {
                     Thumbnails.of(original.toFile()).size(EDGE, EDGE).useExifOrientation(true)
                             .outputFormat(format).outputQuality(0.82).toOutputStream(output);
                 }
-                if (Files.size(temporary) < Files.size(original)) {
-                    Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE);
+                // 只在发布成品时与删除互斥，换图无需等待解码和压缩。
+                synchronized (this) {
+                    if (Files.isRegularFile(original) && Files.size(temporary) < Files.size(original)) {
+                        Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE);
+                    }
                 }
             } finally {
                 Files.deleteIfExists(temporary);
