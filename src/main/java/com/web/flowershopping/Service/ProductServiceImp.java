@@ -1,19 +1,10 @@
 package com.web.flowershopping.Service;
 
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -29,6 +20,7 @@ import com.web.flowershopping.Mapper.OrderMapper;
 import com.web.flowershopping.Mapper.ProductMapper;
 import com.web.flowershopping.Mapper.ShoppingCartMapper;
 import com.web.flowershopping.common.getImagePath;
+import com.web.flowershopping.common.ProductImages;
 import com.web.flowershopping.common.Exception.CreateException;
 import com.web.flowershopping.common.Exception.ReadException;
 
@@ -51,8 +43,15 @@ public class ProductServiceImp implements ProductService{
     @Resource
     ShoppingCartMapper shoppingCartMapper;
 
-    @Value("${upload.path}")
-    String upload_path;
+    @Resource
+    ProductImages images;
+
+    private void setListImage(AttachedFIlePhoto image) {
+        if (image == null) return;
+        String original = image.getAttachedFilePath();
+        image.setOriginalUrl(getimagePath.changeImagePath(original));
+        image.setAttachedFilePath(getimagePath.previewUrl(original));
+    }
 
     public Result selectAllProduct(String product_name,Integer status,boolean Low_Stock){
         Product productReadDTO = new Product();
@@ -62,8 +61,7 @@ public class ProductServiceImp implements ProductService{
         productReadDTO.setStatus(status);
         List<Product> productListResult = productmapper.selectAllProduct(productReadDTO,Low_Stock);
         for(Product product : productListResult){
-            String imagePath = getimagePath.changeImagePath(product.getAttachedFile().getAttachedFilePath());
-            product.getAttachedFile().setAttachedFilePath(imagePath);
+            setListImage(product.getAttachedFile());
         }
         Result result = new Result();
         result.setData(productListResult);
@@ -91,40 +89,15 @@ public class ProductServiceImp implements ProductService{
     @Transactional
     public Result createProduct(String product_name,Integer amount,Integer stock,Integer category,MultipartFile file,String requestNo){
         
-        File dir = new File(upload_path);
-        if(!dir.exists()){
-            dir.mkdirs();
-        }
-        System.out.println("开始文件上传");
-        // 文件上传
-        String filename = file.getOriginalFilename();
-        File dest = new File(upload_path + filename);
-        System.out.println("upload_path = " + upload_path);
-        System.out.println("filename = " + filename);
-        
-        try (InputStream in = file.getInputStream();
-            OutputStream out = new FileOutputStream(dest)) {
-            System.out.println("F: 准备开始流写入");
-            byte[] buffer = new byte[8192];
-            int len;
-            while ((len = in.read(buffer)) != -1) {
-                out.write(buffer, 0, len);
-            }
-            out.flush();
-            System.out.println("G: 文件流写入完成");
-        } catch (Exception e) {
-            e.printStackTrace();
-            throw new CreateException("文件上传失败: " + e.getMessage());
-        }
         //查询requestNo，验证幂等性
         Product requestNoResult = productmapper.selectProductWithRequestNo(requestNo);
         if(requestNoResult != null){
             throw new CreateException("请勿重复提交");
         }
-        System.out.println("执行了创建");
+        String original = images.save(file);
         Product productCreateDTO = new Product();
         AttachedFIlePhoto attachedFilePhoto = new AttachedFIlePhoto();
-        attachedFilePhoto.setAttachedFilePath(upload_path+filename);
+        attachedFilePhoto.setAttachedFilePath(original);
         attachedFilePhoto.setEntryDate(LocalDateTime.now());
         attachedFilePhoto.setUpdateDate(LocalDateTime.now());
         // 添加图片文件进数据库
@@ -165,7 +138,7 @@ public class ProductServiceImp implements ProductService{
         Resultdata.put("stock",createProductCategoryDTO.getStock());
         AttachedFIlePhoto attachedFileResult = new AttachedFIlePhoto();
         attachedFileResult.setAttachedFileId(attached_file_id);
-        String imagePath = getimagePath.changeImagePath(upload_path + filename);
+        String imagePath = getimagePath.changeImagePath(original);
         attachedFileResult.setAttachedFilePath(imagePath);
         Resultdata.put("attachedFile",attachedFileResult);
         result.setData(Resultdata);
@@ -180,33 +153,14 @@ public class ProductServiceImp implements ProductService{
         if(productInfoResult==null){
             throw new ReadException("该产品已经被删除，无法更改");
         }
-        AttachedFIlePhoto attachedReadDTO = new AttachedFIlePhoto();
         Product productUpdateDTO = new Product();
-        String filename = "";
-        String imagePath = "";
-        if(file != null){
-            attachedReadDTO.setAttachedFileId(productInfoResult.getAttachedFile().getAttachedFileId());
-            attachedReadDTO.setAttachedFilePath(productInfoResult.getAttachedFile().getAttachedFilePath());
-            // 删除老的图片(数据库)
-            productmapper.deleteAttachedFile(attachedReadDTO);
-            // 删除真实文件
-            Path filepath = Paths.get(attachedReadDTO.getAttachedFilePath());
-            try{
-                Files.deleteIfExists(filepath);
-            }catch(Exception e){
-                throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"删除图片失败");
-            }
-            // 文件上传
-            filename = file.getOriginalFilename();
-            File dest = new File(upload_path + filename);
-            try {
-                file.transferTo(dest);
-            } catch (IOException e) {
-                throw new CreateException("文件上传失败");
-            }
+        AttachedFIlePhoto previous = productInfoResult.getAttachedFile();
+        String original = previous.getAttachedFilePath();
+        if (file != null && !file.isEmpty()) {
+            original = images.save(file);
             // 文件数据库写入
             AttachedFIlePhoto attachedFIleUpdateDTO = new AttachedFIlePhoto();
-            attachedFIleUpdateDTO.setAttachedFilePath(upload_path+filename);
+            attachedFIleUpdateDTO.setAttachedFilePath(original);
             attachedFIleUpdateDTO.setEntryDate(LocalDateTime.now());
             attachedFIleUpdateDTO.setUpdateDate(LocalDateTime.now());
             productmapper.createAttachedFile(attachedFIleUpdateDTO);
@@ -227,6 +181,10 @@ public class ProductServiceImp implements ProductService{
         productUpdateDTO.setCategory(categoryResult);
         // 更新主表
         productmapper.updateProduct(productUpdateDTO);
+        if (productUpdateDTO.getAttachedFile() != null) {
+            productmapper.deleteAttachedFile(previous);
+            images.deleteAfterCommit(previous.getAttachedFilePath());
+        }
         // 更新库存
         productmapper.updateStock(productUpdateDTO);
         // 更新category
@@ -243,12 +201,10 @@ public class ProductServiceImp implements ProductService{
         Resultdata.put("amount",amount);
         Resultdata.put("stock",stock);
         AttachedFIlePhoto attachedFileResult = new AttachedFIlePhoto();
-        attachedFileResult.setAttachedFileId(productInfoResult.getAttachedFile().getAttachedFileId());
-        if(file != null){
-            imagePath = getimagePath.changeImagePath(upload_path + filename);
-        }else{
-            imagePath = getimagePath.changeImagePath(productInfoResult.getAttachedFile().getAttachedFilePath());
-        }
+        AttachedFIlePhoto current = productUpdateDTO.getAttachedFile() == null
+                ? previous : productUpdateDTO.getAttachedFile();
+        attachedFileResult.setAttachedFileId(current.getAttachedFileId());
+        String imagePath = getimagePath.changeImagePath(original);
         attachedFileResult.setAttachedFilePath(imagePath);
         Resultdata.put("attachedFile",attachedFileResult);
         result.setData(Resultdata);
@@ -276,8 +232,7 @@ public class ProductServiceImp implements ProductService{
     public Result selectMemberAllProduct(Integer category_id,int access_flag) {
         List<Product> products = productmapper.selectProductWithCategoryID(category_id,access_flag);
         for(Product product : products){
-            String imagePath = getimagePath.changeImagePath(product.getAttachedFile().getAttachedFilePath());
-            product.getAttachedFile().setAttachedFilePath(imagePath);
+            setListImage(product.getAttachedFile());
         }
         Result result = new Result();
         result.setData(products);
@@ -311,19 +266,10 @@ public class ProductServiceImp implements ProductService{
         if (cartCount > 0) {
             throw new ReadException("该产品已有用户加入购物车，无法删除");
         }
-        // 删除真实文件
-        Path filepath = Paths.get(productInfoResult.getAttachedFile().getAttachedFilePath());
-        try{
-            Files.deleteIfExists(filepath);
-        }catch(Exception e){
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"删除图片失败");
-        }
-        // 删除图片文件(数据库)
-        AttachedFIlePhoto attachedReadDTO = new AttachedFIlePhoto();
-        attachedReadDTO.setAttachedFileId(productInfoResult.getAttachedFile().getAttachedFileId());
-        attachedReadDTO.setAttachedFilePath(productInfoResult.getAttachedFile().getAttachedFilePath());
-        productmapper.deleteAttachedFile(attachedReadDTO);
+        AttachedFIlePhoto previous = productInfoResult.getAttachedFile();
         productmapper.deleteProduct(product_id);
+        productmapper.deleteAttachedFile(previous);
+        images.deleteAfterCommit(previous.getAttachedFilePath());
         Result result = new Result();
         result.setStatus(204);
         return result;
