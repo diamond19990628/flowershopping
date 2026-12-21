@@ -14,18 +14,18 @@ public interface OrderService {
 
     public Result selectOrderByUserId(Integer user_id, Integer status_id, String order_no);
 
-    public Result deleteOrderByOrderNo(String order_no);
+    public Result deleteOrderByOrderNo(String order_no, int userId);
 
     public Result changeOrderStatus(Integer status_id,Integer order_id);
 
-    public Result changeOrderStatusByOrderNo(Integer status_id,String order_no);
+    public Result changeOrderStatusByOrderNo(Integer status_id,String order_no, int userId);
 
     public Result changeOrderPayStatus(String order_no, Integer status_id);
 
-    public Result createOrder(List<OrderItem> product_info_array, Integer delivery_type_id, Integer delivery_address_id,LocalDateTime delivery_date,Integer user_id, Integer total_amount, String requestNo);
+    public Result createOrder(List<OrderItem> product_info_array, Integer delivery_type_id, Integer delivery_address_id,LocalDateTime delivery_date,Integer user_id, String requestNo);
 
     // 支付
-    public Result pay(String order_no, Integer total_amount, String openId);
+    public Result pay(String order_no, Integer total_amount, String openId, int userId);
 
     // 通过高德地图获取配送距离和时间
     public Result getDeliveryInfoByGaoDe(Integer delivery_address_id);

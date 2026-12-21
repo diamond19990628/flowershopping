@@ -20,6 +20,8 @@ public class CategoryServiceImp implements CategoryService{
 
     @Resource
     CategoryMapper categoryMapper;
+    @Resource
+    ProductListCache productLists;
     public Result selectAllCategory(){
 
         List<Map<String,Object>> cateGoryList = categoryMapper.selectAllCategories();
@@ -56,6 +58,7 @@ public class CategoryServiceImp implements CategoryService{
         }else{
             throw new CreateException("创建失败");
         }
+        productLists.invalidateAfterCommit();
         return result;
         
     }
@@ -76,6 +79,7 @@ public class CategoryServiceImp implements CategoryService{
         categoryMapper.deleteCategoryWithID(category_id);
         Result result = new Result();
         result.setStatus(204);
+        productLists.invalidateAfterCommit();
         return result;
     }
     @Override
@@ -98,6 +102,7 @@ public class CategoryServiceImp implements CategoryService{
         }else{
             throw new CreateException("该分类已经不存在，无法修改");
         }
+        productLists.invalidateAfterCommit();
         return result;
     }
 
@@ -120,6 +125,7 @@ public class CategoryServiceImp implements CategoryService{
         Result result = new Result();
         result.setStatus(200);
         result.setData(cateGoriesList);
+        productLists.invalidateAfterCommit();
         return result;
     }
 }

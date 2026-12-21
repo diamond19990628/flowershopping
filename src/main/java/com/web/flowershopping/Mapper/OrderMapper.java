@@ -1,6 +1,9 @@
 package com.web.flowershopping.Mapper;
 
 import java.util.List;
+import java.util.Set;
+import org.apache.ibatis.annotations.MapKey;
+import com.web.flowershopping.Entity.Product;
 import java.util.Map;
 
 import org.apache.ibatis.annotations.Mapper;
@@ -45,26 +48,17 @@ public interface OrderMapper {
         @Param("status_id") Integer status_id
     );
 
-    public Map<String, Object> selectStock(
-        @Param("product_id") Integer product_id
-    );
+    @MapKey("productId")
+    Map<Integer, Product> selectPrices(@Param("ids") Set<Integer> ids);
 
-    public Map<String, Object> selectStockById(
-        @Param("product_id") Integer product_id
-    );
+    int deductStock(@Param("id") int id, @Param("quantity") int quantity, @Param("price") int price);
 
-    // 更新库存，使用乐观锁版本号控制并发
-    public int updateStock(
-        @Param("product_id") Integer product_id,
-        @Param("quantity") Integer quantity,
-        @Param("version") Integer version
-    );
+    Integer lockOrder(@Param("orderNo") String orderNo, @Param("userId") Integer userId,
+                      @Param("unpaidOnly") boolean unpaidOnly);
 
-    public int restoreStock(
-        @Param("product_id") Integer product_id,
-        @Param("quantity") Integer quantity,
-        @Param("version") Integer version
-    );
+    List<OrderItem> stockToRestore(@Param("id") int id);
+
+    int restoreStock(@Param("id") int id, @Param("quantity") int quantity);
 
     public int createOrder(
         @Param("order") Order order,
@@ -72,7 +66,7 @@ public interface OrderMapper {
     );
 
     public int createOrderItems(
-        @Param("orderItems") OrderItem orderItems
+        @Param("orderId") int orderId, @Param("items") List<OrderItem> items
     );
 
     // 通过订单ID查询订单详情

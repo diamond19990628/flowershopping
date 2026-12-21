@@ -6,7 +6,9 @@ import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.TreeMap;
+import com.web.flowershopping.Entity.Product;
+import org.springframework.dao.DuplicateKeyException;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -63,9 +65,10 @@ public class OrderServiceImp implements OrderService{
     @Value("${wechat.MerchantId}")
     private String MerchantId;
 
-    private static final ConcurrentHashMap sessionStore = new ConcurrentHashMap<>();
-
-    Integer order_id = 0;
+    @Resource
+    ProductListCache productLists;
+    @Resource
+    OrderCancellation cancellation;
 
     @Override
     public Result selectAllOrder(String searchString,Integer status_id,boolean is_today_order) {
@@ -116,33 +119,49 @@ public class OrderServiceImp implements OrderService{
         return result;
     }
 
-    // 创建订单，涉及到订单项的创建和库存的扣除，使用事务管理保证数据一致性
     @Transactional
     @Override
     public Result createOrder(List<OrderItem> product_info_array, Integer delivery_type_id, Integer delivery_address_id,
-            LocalDateTime delivery_date, Integer user_id, Integer total_amount, String requestNo) {
-        Double total_amount_double = total_amount.doubleValue();
-        for(OrderItem orderItem : product_info_array){
-            if(orderItem.getProduct().getProductId() == null || orderItem.getQuantity() == null){
-                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "订单项参数不完整");
-            }
-            // 获取当前库存量和版本号
-            Map<String, Object> stockInfo = orderMapper.selectStock(orderItem.getProduct().getProductId());
-            if(stockInfo == null){
-                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "商品库存信息不存在");
-            }
-            if((Integer) stockInfo.get("stock_count") <= 0){
-                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "商品库存不足");
-            }
-            if((Integer)stockInfo.get("stock_count")-orderItem.getQuantity() < 0){
-                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "商品库存不足，无法满足订单需求");
-            }
-            // 扣除库存，使用乐观锁版本号控制并发
-            int rowsAffected = orderMapper.updateStock(orderItem.getProduct().getProductId(), orderItem.getQuantity(), (Integer) stockInfo.get("version"));
-            if(rowsAffected == 0){
-                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "商品库存更新失败，可能是由于库存不足或版本号过期，请重试");
-            }
+            LocalDateTime delivery_date, Integer user_id, String requestNo) {
+        if (product_info_array == null || product_info_array.isEmpty()) {
+            throw new ParamException("订单不能为空");
         }
+        if (Integer.valueOf(2).equals(delivery_type_id)) {
+            DeliveryAddress address = delivery_address_id == null ? null
+                    : userLoginMapper.selectDeliveryAddressById(delivery_address_id);
+            if (address == null || !user_id.equals(address.getUser_id())) {
+                throw new ParamException("配送地址无效");
+            }
+        } else if (Integer.valueOf(1).equals(delivery_type_id)) {
+            delivery_address_id = null;
+        } else {
+            throw new ParamException("配送方式无效");
+        }
+
+        // 同一商品可配不同贺卡。合并库存数量，并按商品 ID 顺序加锁。
+        Map<Integer, Integer> quantities = new TreeMap<>();
+        int total = 0;
+        Map<Integer, Product> prices;
+        try {
+            for (OrderItem line : product_info_array) {
+                if (line == null || line.getProduct() == null || line.getProduct().getProductId() == null
+                        || line.getProduct().getProductId() <= 0 || line.getQuantity() == null || line.getQuantity() <= 0) {
+                    throw new ParamException("商品和数量必须为正整数");
+                }
+                quantities.merge(line.getProduct().getProductId(), line.getQuantity(), Math::addExact);
+            }
+            prices = orderMapper.selectPrices(quantities.keySet());
+            for (var entry : quantities.entrySet()) {
+                Product product = prices.get(entry.getKey());
+                if (product == null || product.getAmount() == null || product.getAmount() < 0) {
+                    throw new ParamException("商品不存在或已下架");
+                }
+                total = Math.addExact(total, Math.multiplyExact(product.getAmount(), entry.getValue()));
+            }
+        } catch (ArithmeticException e) {
+            throw new ParamException("商品数量或金额超出范围");
+        }
+        double total_amount_double = total;
         LocalDateTime now = LocalDateTime.now();
         // 实现预约折扣活动,重新计算total_amount
         // 2026-08-11 将最新开发的折扣功能集成到购物车总金额计算中
@@ -181,7 +200,6 @@ public class OrderServiceImp implements OrderService{
                 Integer advanceDays = discount.getAdvance_days();
                 LocalDate nowDate = LocalDate.now();
                 LocalDate earliestBookingDate = nowDate.plusDays(advanceDays);
-                System.out.println(earliestBookingDate);
                 if(booking_date.isAfter(earliestBookingDate)){
                     double discountRate = discount.getDiscount_rate();
                     total_amount_double = (total_amount_double * (discountRate / 10));
@@ -190,20 +208,17 @@ public class OrderServiceImp implements OrderService{
 
         }
         // 将金额转换为整数，避免浮点数计算误差
-        Integer total_amount_int = (int) Math.round(total_amount_double);
-        System.out.println(total_amount_int);
+        if (!Double.isFinite(total_amount_double) || total_amount_double < 0
+                || Math.round(total_amount_double) > Integer.MAX_VALUE / 100) {
+            throw new ParamException("订单金额超出支付范围");
+        }
+        int total_amount_int = (int) Math.round(total_amount_double);
         // 订单创建逻辑
         //创建订单号
         DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
 
         String time = now.format(formatter);
         String order_no = time + String.format("%04d", user_id);
-        // 创建锁粒度
-        // 再次确认订单号唯一性，防止并发创建订单时订单号重复
-        Order existingOrder = orderMapper.selectOrderByOrderNo(order_no, requestNo);
-        if(existingOrder != null){
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "订单号已存在，请重试");
-        }
         Order order = new Order();
         User user = new User();
         deliveryType deliveryType = new deliveryType();
@@ -218,26 +233,27 @@ public class OrderServiceImp implements OrderService{
         order.setDeliveryAddress(deliveryAddress);
         order.setCreate_time(LocalDateTime.now());
         order.setDelivery_date(delivery_date);
-        int rowsAffected = orderMapper.createOrder(order,requestNo);
-        if(rowsAffected == 0){
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "订单创建失败");
+        // 依赖 order_no 和 requestNo 的唯一索引，避免先查再插的竞争窗口。
+        try {
+            if (orderMapper.createOrder(order, requestNo) != 1) {
+                throw new ParamException("订单创建失败");
+            }
+        } catch (DuplicateKeyException e) {
+            throw new ParamException("订单已提交，请勿重复下单");
         }
-        // 获取新创建订单的ID
-        order_id = order.getOrder_id();
-        // 创建订单项
-        for(OrderItem orderItem : product_info_array){
-            orderItem.setOrder_id(order_id);
-            int itemRowsAffected = orderMapper.createOrderItems(orderItem);
-            if(itemRowsAffected == 0){
-                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "订单项创建失败");
+        final int orderId = order.getOrder_id();
+        for (var entry : quantities.entrySet()) {
+            int id = entry.getKey();
+            if (orderMapper.deductStock(id, entry.getValue(), prices.get(id).getAmount()) != 1) {
+                throw new ParamException("库存不足或商品信息已变更，请刷新后重试");
             }
         }
-        
-        Order selectedOrder = orderMapper.selectOrderById(order_id);
-        // 删除购物车
-        for(OrderItem orderItem : product_info_array){
-            shoppingCartMapper.deleteCartItem(user_id, orderItem.getProduct().getProductId());
+        if (orderMapper.createOrderItems(orderId, product_info_array) != product_info_array.size()) {
+            throw new ParamException("订单项创建失败");
         }
+        shoppingCartMapper.deleteCartItems(user_id, quantities.keySet());
+        Order selectedOrder = orderMapper.selectOrderById(orderId);
+        productLists.invalidateAfterCommit();
         Result result = new Result();
         result.setStatus(200);
         result.setData(selectedOrder);
@@ -248,11 +264,11 @@ public class OrderServiceImp implements OrderService{
 
     // 支付接口
     @Override
-    public Result pay(String order_no, Integer total_amount, String openId) {
+    public Result pay(String order_no, Integer total_amount, String openId, int userId) {
         // 乐观锁查询订单信息，确认订单状态和金额
         Order order = orderMapper.selectOrderByOrderNo(order_no,null);
         // 根据用户id获取openid（微信支付需要）
-        if(order == null ){
+        if (order == null || order.getUser().getUser_id() != userId) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "订单不存在");
         }
         if(order.getTotal_amount() != total_amount){
@@ -292,16 +308,17 @@ public class OrderServiceImp implements OrderService{
         return result;
     }
 
-    public Result changeOrderPayStatus(String order_no, Integer status_id){
-        Order order = orderMapper.selectOrderByOrderNo(order_no,null);
-        if(order == null){
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "订单不存在");
-        }
-        if(order.getPay_status() != 0){
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "订单状态不合法，无法更新支付状态");
-        }
-        orderMapper.changeOrderPayStatusByOrderId(order.getOrder_id(), 1);
+    @Override
+    @Transactional
+    public Result changeOrderPayStatus(String order_no, Integer status_id) {
+        // 和超时取消锁同一订单，避免已删除的订单被误报为支付成功。
+        Integer id = orderMapper.lockOrder(order_no, null, false);
         Result result = new Result();
+        if (id == null) {
+            result.setStatus(404);
+            return result;
+        }
+        orderMapper.changeOrderPayStatusByOrderId(id, 1);
         result.setStatus(200);
         return result;
     }
@@ -325,10 +342,10 @@ public class OrderServiceImp implements OrderService{
 
     @Transactional
     @Override
-    public Result changeOrderStatusByOrderNo(Integer status_id, String order_no) {
+    public Result changeOrderStatusByOrderNo(Integer status_id, String order_no, int userId) {
         // 获取订单信息
         Order order = orderMapper.selectOrderByOrderNo(order_no,null);
-        if(order == null){
+        if (order == null || order.getUser().getUser_id() != userId) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "订单不存在");
         }
         if(order.getStatus().getStatusId() == status_id){
@@ -371,28 +388,8 @@ public class OrderServiceImp implements OrderService{
     }
 
     @Override
-    public Result deleteOrderByOrderNo(String order_no) {
-        // TODO Auto-generated method stub
-        Order order =orderMapper.selectOrderByOrderNo(order_no,null);
-        if(order != null){
-            Integer order_id = order.getOrder_id();
-            if(order.getStatus().getStatusId() == 0){ // 如果订单未支付
-                // 查询订单项详情
-                List<OrderItem> orderItems = orderMapper.selectOrderItemByOrderId(order_id);
-                System.out.println(orderItems);
-                // 恢复库存
-                for(OrderItem item : orderItems){
-                    Integer product_id = item.getProduct().getProductId();
-                    Integer quantity = item.getQuantity();
-                    Integer version = (Integer)orderMapper.selectStockById(product_id).get("version");
-                    orderMapper.restoreStock(product_id, quantity, version);
-                }
-                // 删除订单项
-                orderMapper.deleteOrderItemsByOrderId(order_id);
-                // 删除该订单
-                orderMapper.deleteOrderByOrderNo(order_no);
-            }
-        }
+    public Result deleteOrderByOrderNo(String order_no, int userId) {
+        cancellation.cancelUnpaid(order_no, userId);
         Result result = new Result();
         result.setStatus(204);
         result.setMsg("订单删除成功");

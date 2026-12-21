@@ -45,6 +45,8 @@ public class ProductServiceImp implements ProductService{
 
     @Resource
     ProductImages images;
+    @Resource
+    ProductListCache productLists;
 
     private void setListImage(AttachedFIlePhoto image) {
         if (image == null) return;
@@ -124,6 +126,7 @@ public class ProductServiceImp implements ProductService{
         }
         categoryDTO.setCategoryId(category);
         productmapper.createProductCategory(categoryDTO, productCreateDTO);
+        productLists.invalidateAfterCommit();
         Result result = new Result();
         result.setStatus(200);
         // response
@@ -189,6 +192,7 @@ public class ProductServiceImp implements ProductService{
         productmapper.updateStock(productUpdateDTO);
         // 更新category
         productmapper.updateProductCategory(productUpdateDTO);
+        productLists.invalidateAfterCommit();
         Result result = new Result();
         // 设置response
         Map<String,Object> Resultdata = new HashMap<String,Object>();
@@ -219,6 +223,7 @@ public class ProductServiceImp implements ProductService{
         productUpdateDTO.setProductId(product_id);
         productUpdateDTO.setStatus(status);
         productmapper.updateProductStatus(productUpdateDTO);
+        productLists.invalidateAfterCommit();
         Result result = new Result();
         result.setStatus(200);
         Map<String,Object> resultData = new HashMap<String,Object>();
@@ -230,10 +235,11 @@ public class ProductServiceImp implements ProductService{
 
     @Override
     public Result selectMemberAllProduct(Integer category_id,int access_flag) {
-        List<Product> products = productmapper.selectProductWithCategoryID(category_id,access_flag);
-        for(Product product : products){
-            setListImage(product.getAttachedFile());
-        }
+        List<Product> products = productLists.get(category_id, access_flag, () -> {
+            List<Product> loaded = productmapper.selectProductWithCategoryID(category_id, access_flag);
+            loaded.forEach(product -> setListImage(product.getAttachedFile()));
+            return loaded;
+        });
         Result result = new Result();
         result.setData(products);
         result.setStatus(200);
@@ -268,6 +274,7 @@ public class ProductServiceImp implements ProductService{
         }
         AttachedFIlePhoto previous = productInfoResult.getAttachedFile();
         productmapper.deleteProduct(product_id);
+        productLists.invalidateAfterCommit();
         productmapper.deleteAttachedFile(previous);
         images.deleteAfterCommit(previous.getAttachedFilePath());
         Result result = new Result();

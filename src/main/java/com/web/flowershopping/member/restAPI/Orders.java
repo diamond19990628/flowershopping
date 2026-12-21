@@ -27,7 +27,7 @@ import com.web.flowershopping.Entity.Product;
 import com.web.flowershopping.Entity.Result;
 import com.web.flowershopping.Entity.User;
 import com.web.flowershopping.Mapper.OrderMapper;
-import com.web.flowershopping.Mapper.ProductMapper;
+import com.web.flowershopping.Service.OrderCancellation;
 import com.web.flowershopping.Service.OrderService;
 import com.web.flowershopping.common.WXPayUtility;
 import com.web.flowershopping.common.WeChat;
@@ -55,7 +55,7 @@ public class Orders {
     @Resource
     OrderMapper orderMapper;
     @Resource
-    ProductMapper productMapper;
+    OrderCancellation cancellation;
     @Resource
     WeChat wechat;
     @PostMapping("/member/orders")
@@ -63,33 +63,38 @@ public class Orders {
         //TODO: process POST request
         String token = request.getHeader("token");
         sessions.auth_session(request, token);
-        List<Map<String, Object>> rawList =(List<Map<String, Object>>) Requestdata.get("product_info_array");
-        int amount = 0;
+        if (!(Requestdata.get("product_info_array") instanceof List<?> rawList) || rawList.isEmpty()) {
+            throw new ParamException("订单不能为空");
+        }
         List<OrderItem> orderItems = new ArrayList<>();
-        for(Map<String, Object> item : rawList){
+        for (Object raw : rawList) {
+            if (!(raw instanceof Map<?, ?> item) || !(item.get("productId") instanceof Integer productId)
+                    || productId <= 0 || !(item.get("quantity") instanceof Integer quantity) || quantity <= 0) {
+                throw new ParamException("商品和数量必须为正整数");
+            }
             OrderItem orderItemRequest = new OrderItem();
             Product product = new Product();
             Card card = new Card();
-            product.setProductId((Integer)item.get("productId"));
-            // 查询该商品金额
-            Integer productAmount = productMapper.selectProductAmountByProductId((Integer)item.get("productId"));
+            product.setProductId(productId);
             card.setCard_id((Integer) item.get("cardId"));
             orderItemRequest.setProduct(product);
             orderItemRequest.setCard(card);
             orderItemRequest.setIs_anonymous((Integer) item.get("is_anonymous"));
-            orderItemRequest.setQuantity((Integer) item.get("quantity"));
+            orderItemRequest.setQuantity(quantity);
             orderItemRequest.setComment((String) item.get("comment"));
             orderItems.add(orderItemRequest);
-            amount += (Integer) item.get("quantity") * productAmount;
         }
-        Integer user_id = (Integer) Requestdata.get("user_id");
-        Integer total_amount = amount;
+        int user_id = currentUserId(request);
         Integer delivery_type_id = (Integer) Requestdata.get("delivery_type_id");
         Integer delivery_address_id = (Integer) Requestdata.get("delivery_address_id");
         LocalDateTime delivery_date_str = LocalDateTime.parse(Requestdata.get("delivery_date").toString(),DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
         String requestNo = (String)Requestdata.get("requestNo");
-        Result result = orderService.createOrder(orderItems, delivery_type_id, delivery_address_id, delivery_date_str, user_id, total_amount, requestNo);
+        Result result = orderService.createOrder(orderItems, delivery_type_id, delivery_address_id, delivery_date_str, user_id, requestNo);
         return result;
+    }
+
+    private int currentUserId(HttpServletRequest request) {
+        return ((User) request.getSession(false).getAttribute("user_id")).getUser_id();
     }
 
     // 获取订单列表
@@ -97,7 +102,7 @@ public class Orders {
     public Result getMethodName(HttpServletRequest request, @PathVariable("user_id") Integer user_id,@RequestParam(value = "status_id", defaultValue = "0") Integer status_id,@RequestParam(value = "order_no", defaultValue = "") String order_no) {
         String token = request.getHeader("token");
         sessions.auth_session(request, token);
-        Result result = orderService.selectOrderByUserId(user_id, status_id, order_no);
+        Result result = orderService.selectOrderByUserId(currentUserId(request), status_id, order_no);
         return result;
     }
 
@@ -107,7 +112,7 @@ public class Orders {
         String token = request.getHeader("token");
         sessions.auth_session(request, token);
         Integer status_id = Integer.valueOf(data.get("status_id").toString());
-        Result result = orderService.changeOrderStatusByOrderNo(status_id, order_no);
+        Result result = orderService.changeOrderStatusByOrderNo(status_id, order_no, currentUserId(request));
         return result;
     }
     
@@ -116,7 +121,7 @@ public class Orders {
     public ResponseEntity deleteOrders(HttpServletRequest request,@PathVariable("order_no")String order_no){
         String token = request.getHeader("token");
         sessions.auth_session(request, token);
-        Result result = orderService.deleteOrderByOrderNo(order_no);
+        Result result = orderService.deleteOrderByOrderNo(order_no, currentUserId(request));
         if(result.getStatus() == 204){
             return ResponseEntity.noContent().build();
         }else{
@@ -134,7 +139,6 @@ public class Orders {
         Integer total_amount = (Integer) Requestdata.get("total_amount");
         HttpSession session = request.getSession(false);
         User user = (User) session.getAttribute("user_id");
-        System.out.println((User) session.getAttribute("user_id"));
         if(user == null){
             throw new ParamException("用户未登录");
         }
@@ -143,7 +147,7 @@ public class Orders {
             throw new ParamException("用户未绑定微信，无法使用微信支付");
         }
         // 微信支付逻辑
-        Result result = orderService.pay(order_no, total_amount, openId);
+        Result result = orderService.pay(order_no, total_amount, openId, user.getUser_id());
         return result;
     }
 
@@ -167,14 +171,12 @@ public class Orders {
             // 真实代码中应该验证订单号和金额等信息，确保回调数据的合法性和安全性
             if("SUCCESS".equals(tradeState)){
                 // 验证订单是否存在
-                Order order = orderMapper.selectOrderByOrderNo(order_no, null);
-                if (order == null) {
+                Result payment = orderService.changeOrderPayStatus(order_no, 1);
+                if (payment.getStatus() == 404) {
                     String refund_no = UUID.randomUUID().toString()+data.get("out_trade_no");
                     wechat.refundWithRequestRefund(order_no, refund_no, amount);
                     return Map.of("code", "SUCCESS", "发起退款", "成功");
                 }else{
-                    // 更新订单支付状态
-                    orderService.changeOrderPayStatus(order_no, 1);
                     return Map.of("code", "SUCCESS", "message", "成功");
                 }
             }
@@ -184,15 +186,6 @@ public class Orders {
             return Map.of("code", "FAIL", "message", "失败");
         }
         return Map.of("code", "FAIL", "message", "失败");
-    }
-
-    // 测试接口，模拟微信支付回调
-    @PostMapping("/test/pay/notify")
-    public String postMethodName(@RequestBody Map<String, Object> body) {
-        //TODO: process POST request
-        String order_no = (String) body.get("order_no_test");
-        orderService.changeOrderPayStatus(order_no, 1);
-        return "success";
     }
 
     // 退款接口
@@ -205,6 +198,10 @@ public class Orders {
             throw new ParamException("缺少必要字段");
         }
         String order_no = (String) body.get("order_no");
+        Order owned = orderMapper.selectOrderByOrderNo(order_no, null);
+        if (owned == null || owned.getUser().getUser_id() != currentUserId(request)) {
+            throw new ParamException("订单不存在");
+        }
         Integer refund_amount = (Integer) body.get("refund_amount");
         String refund_no = UUID.randomUUID().toString()+order_no;
         
@@ -237,26 +234,7 @@ public class Orders {
             String tradeState = (String) data.get("refund_status");
             String outRefundNo = (String) data.get("out_refund_no");
             if("SUCCESS".equals(tradeState)){
-                Order order =orderMapper.selectOrderByOrderNo(order_no,null);
-                System.out.println(order);
-                if(order != null){
-                    Integer order_id = order.getOrder_id();
-                    // 查询订单项详情
-                    List<OrderItem> orderItems = orderMapper.selectOrderItemByOrderId(order_id);
-                    // 恢复库存
-                    for(OrderItem item : orderItems){
-                        Integer product_id = item.getProduct().getProductId();
-                        Integer quantity = item.getQuantity();
-                        Integer version = (Integer)orderMapper.selectStockById(product_id).get("version");
-                        orderMapper.restoreStock(product_id, quantity, version);
-                    }
-                    // 删除订单项
-                    orderMapper.deleteOrderItemsByOrderId(order_id);
-                    // 删除该订单
-                    orderMapper.deleteOrderByOrderNo(order_no);
-                }
-                // 将该订单信息存入退款记录表，供管理员查询和统计等使用
-                orderMapper.createRefundRecord(outRefundNo, order_no, 1);
+                cancellation.refundSucceeded(order_no, outRefundNo);
                 return Map.of("code", "SUCCESS", "message", "成功");
             }
         }catch(Exception e){
@@ -267,15 +245,6 @@ public class Orders {
         return Map.of("code", "FAIL", "message", "失败");
     }
     
-    @PostMapping("/test/refund/notify")
-    public String test(@RequestBody Map<String, Object> body) {
-        String order_no = (String) body.get("order_no");
-        orderMapper.deleteOrderByOrderNo(order_no);
-        // 将该订单信息存入退款记录表，供管理员查询和统计等使用
-        orderMapper.createRefundRecord("testtesttest", order_no, 1);
-        return "success";
-    }
-
     // 生成requestNo
     @PostMapping("/member/orders/requestNo")
     public Result generateRequestNo(HttpServletRequest request) {
