@@ -80,4 +80,8 @@
         DELETE FROM shopping_cart WHERE user_id = #{user_id} AND product_id = #{product_id}
     </delete>
 
+    <delete id="deleteCartItems">
+        DELETE FROM shopping_cart WHERE user_id = #{userId} AND product_id IN
+        <foreach collection="ids" item="id" open="(" close=")" separator=",">#{id}</foreach>
+    </delete>
 </mapper>

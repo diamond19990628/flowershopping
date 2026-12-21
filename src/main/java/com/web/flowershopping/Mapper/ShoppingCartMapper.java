@@ -23,6 +23,8 @@ public interface ShoppingCartMapper {
         @Param("cartItem") shoppingCart cartItem
     );
 
+    int deleteCartItems(@Param("userId") int userId, @Param("ids") java.util.Set<Integer> ids);
+
     public int deleteCartItem(
         @Param("user_id") int user_id,
         @Param("product_id") int product_id

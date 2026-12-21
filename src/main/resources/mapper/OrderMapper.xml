@@ -33,10 +33,13 @@
     </resultMap>
     <!-- 子查询专用 -->
     <resultMap id="OrderItemMap" type="com.web.flowershopping.Entity.OrderItem">
-        <id property="quantity" column="quantity"/>
-        <id property="comment" column="comment"/>
-        <id property="is_anonymous" column="is_anonymous"/>
-        <id property="attachedFilePath" column="attached_file_path"/>
+        <id property="order_id" column="order_id"/>
+        <id column="product_id" javaType="java.lang.Integer"/>
+        <id column="card_id" javaType="java.lang.Integer"/>
+        <result property="quantity" column="quantity"/>
+        <result property="comment" column="comment"/>
+        <result property="is_anonymous" column="is_anonymous"/>
+        <result property="attachedFilePath" column="attached_file_path"/>
         <association property="product" javaType="com.web.flowershopping.Entity.Product">
             <id property="productId" column="product_id"/>
             <id property="productName" column="product_name"/>
@@ -185,6 +188,7 @@
     <!-- 子查询 -->
     <select id="selectOrderItemByOrderId" resultMap="OrderItemMap">
         select
+            oi.order_id,
             pm.product_id,
             pm.product_name,
             oi.quantity,
@@ -273,37 +277,38 @@
     <update id="changeOrderPayStatusByOrderId">
         UPDATE order_master
         SET pay_status = #{status_id},status_id = #{status_id}, update_time = now()
-        WHERE order_id = #{order_id}
+        WHERE order_id = #{order_id} AND pay_status = 0 AND status_id = 0
     </update>
 
-    <!-- 查询当前库存 -->
-    <select id="selectStock" resultType="map">
-        SELECT stock_master.stock_count, stock_master.version FROM stock_master
-        INNER JOIN product_master ON stock_master.product_id = product_master.product_id
-        WHERE stock_master.product_id = #{product_id}
-        AND stock_master.stock_count &gt;0
-        AND product_master.status = 1
+    <select id="selectPrices" resultType="com.web.flowershopping.Entity.Product">
+        SELECT product_id AS productId, amount FROM product_master
+        WHERE status = 1 AND product_id IN
+        <foreach collection="ids" item="id" open="(" close=")" separator=",">#{id}</foreach>
     </select>
 
-    <select id="selectStockById" resultType="map">
-        SELECT stock_master.stock_count, stock_master.version FROM stock_master
-        INNER JOIN product_master ON stock_master.product_id = product_master.product_id
-        WHERE stock_master.product_id = #{product_id}
-        AND product_master.status = 1
-    </select>
-
-    <!-- 更新库存 -->
-    <update id="updateStock">
+    <update id="deductStock">
         UPDATE stock_master
         SET stock_count = stock_count - #{quantity}, version = version + 1
-        WHERE product_id = #{product_id} AND version = #{version}
+        WHERE product_id = #{id} AND #{quantity} &gt; 0 AND stock_count &gt;= #{quantity}
+          AND EXISTS (SELECT 1 FROM product_master
+                      WHERE product_id = #{id} AND status = 1 AND amount = #{price})
     </update>
 
-    <!-- 恢复库存 -->
+    <select id="lockOrder" resultType="int">
+        SELECT order_id FROM order_master WHERE order_no = #{orderNo}
+        <if test="userId != null">AND user_id = #{userId}</if>
+        <if test="unpaidOnly">AND status_id = 0 AND pay_status = 0</if>
+        FOR UPDATE
+    </select>
+
+    <select id="stockToRestore" resultMap="OrderItemMap">
+        SELECT order_id, product_id, SUM(quantity) AS quantity FROM order_item
+        WHERE order_id = #{id} GROUP BY order_id, product_id ORDER BY product_id
+    </select>
+
     <update id="restoreStock">
-        UPDATE stock_master
-        SET stock_count = stock_count + #{quantity}, version = version + 1
-        WHERE product_id = #{product_id} AND version = #{version}
+        UPDATE stock_master SET stock_count = stock_count + #{quantity}, version = version + 1
+        WHERE product_id = #{id} AND #{quantity} &gt; 0
     </update>
 
     <!-- 创建订单 -->
@@ -315,7 +320,10 @@
     <!-- 创建订单项 -->
     <insert id="createOrderItems">
         INSERT INTO order_item (order_id, product_id, card_id, quantity, is_anonymous, comment)
-        VALUES (#{orderItems.order_id}, #{orderItems.product.productId}, #{orderItems.card.card_id}, #{orderItems.quantity}, #{orderItems.is_anonymous}, #{orderItems.comment})
+        VALUES
+        <foreach collection="items" item="line" separator=",">
+            (#{orderId}, #{line.product.productId}, #{line.card.card_id}, #{line.quantity}, #{line.is_anonymous}, #{line.comment})
+        </foreach>
     </insert>
 
     <!-- 根据订单编号删除订单 -->
@@ -332,6 +340,7 @@
      <insert id="createRefundRecord">
         INSERT INTO refund_master (out_refund_no, order_no, status, create_time, update_time)
         VALUES (#{out_refund_no}, #{order_no}, #{status}, now(), now())
+        ON DUPLICATE KEY UPDATE status = #{status}
      </insert>
 
      <!-- 更新退款状态 -->
